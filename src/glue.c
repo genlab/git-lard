@@ -1,3 +1,6 @@
+/* must come first: sets the feature macros (_GNU_SOURCE etc.) for all system headers */
+#include "git/git-compat-util.h"
+
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -13,6 +16,13 @@
 #include "git/submodule.h"
 #include "git/lockfile.h"
 #include "git/repository.h"
+#include "git/hashmap.h"
+#include "git/tree.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "glue.h"
 #include "verify.h"
@@ -44,9 +54,58 @@ const char* GetGitWorkTree()
     return get_git_work_tree();
 }
 
-void ParsePathspec( const char* prefix )
+void ParsePathspec( const char* prefix, const char** patterns )
 {
-    parse_pathspec( &pathspec, 0, PATHSPEC_PREFER_CWD, prefix, NULL );
+    static int parsed = 0;
+    if( parsed ) clear_pathspec( &pathspec );
+    parse_pathspec( &pathspec, 0, PATHSPEC_PREFER_CWD, prefix, patterns );
+    parsed = 1;
+}
+
+int CopyFdToFd( int in, int out, uint64_t* copied )
+{
+    *copied = 0;
+#ifdef __linux__
+    /* copy_file_range only works between regular files (git filters use pipes). */
+    struct stat si, so;
+    if( fstat( in, &si ) == 0 && fstat( out, &so ) == 0 && S_ISREG( si.st_mode ) && S_ISREG( so.st_mode ) )
+    {
+        for(;;)
+        {
+            ssize_t r = copy_file_range( in, NULL, out, NULL, 1 << 30, 0 );
+            if( r > 0 ) { *copied += r; continue; }
+            if( r == 0 ) return 0;
+            if( errno == EINTR ) continue;
+            if( *copied == 0 ) break;   /* not supported here, fall back to read/write */
+            return -1;
+        }
+    }
+#endif
+    enum { BufSize = 64 * 1024 };
+    char buf[BufSize];
+    for(;;)
+    {
+        ssize_t r = read( in, buf, BufSize );
+        if( r == 0 ) return 0;
+        if( r < 0 )
+        {
+            if( errno == EINTR ) continue;
+            return -1;
+        }
+        char* p = buf;
+        while( r > 0 )
+        {
+            ssize_t w = write( out, p, r );
+            if( w < 0 )
+            {
+                if( errno == EINTR ) continue;
+                return -1;
+            }
+            p += w;
+            r -= w;
+            *copied += w;
+        }
+    }
 }
 
 int CheckIfConfigKeyExists( const char* key )
@@ -154,11 +213,11 @@ static void show_fat_object( struct object* obj, const char* name, void* data )
         struct object_info oi = { NULL };
         oi.sizep = &size;
         sha1_object_info_extended( obj->oid.hash, &oi, OBJECT_INFO_LOOKUP_REPLACE );
-        if( size == GitFatMagic )
+        if( IsFatMagicLen( size ) )
         {
             enum object_type type;
             void* ptr = read_sha1_file( obj->oid.hash, &type, &size );
-            if( memcmp( ptr, "#$# git-fat ", 12 ) == 0 )
+            if( ptr && IsFatMagicLen( size ) && memcmp( ptr, "#$# git-fat ", 12 ) == 0 )
             {
                 ((void(*)(char*))data)( ptr );
             }
@@ -312,21 +371,28 @@ void CheckoutFiles( struct CheckoutData(*cb)() )
             if( ce_namelen( ce ) != namelen || memcmp( ce->name, data.to, namelen ) ) break;
             pos++;
 
-            FILE* in = fopen( data.from, "rb" );
-            FILE* out = fopen( data.to, "wb" );
-
-            enum { BufSize = 64 * 1024 };
-            char buf[BufSize];
-            int size;
-            do
+            int in = open( data.from, O_RDONLY );
+            if( in < 0 )
             {
-                size = fread( buf, 1, BufSize, in );
-                fwrite( buf, 1, size, out );
+                fprintf( stderr, "Cannot open %s: %s\n", data.from, strerror( errno ) );
+                break;
             }
-            while( size == BufSize );
-
-            fclose( in );
-            fclose( out );
+            int out = open( data.to, O_WRONLY | O_TRUNC );
+            if( out < 0 )
+            {
+                fprintf( stderr, "Cannot write %s: %s\n", data.to, strerror( errno ) );
+                close( in );
+                break;
+            }
+            uint64_t copied;
+            int err = CopyFdToFd( in, out, &copied );
+            close( in );
+            if( close( out ) != 0 ) err = -1;
+            if( err != 0 )
+            {
+                fprintf( stderr, "Error restoring %s: %s\n", data.to, strerror( errno ) );
+                break;
+            }
 
             struct stat st;
             lstat( ce->name, &st );
@@ -386,4 +452,167 @@ void GetLinks( void (*cb)( const char* ) )
             }
         }
     }
+}
+
+/* ---- blob paths across history (git fat find) ---- */
+
+struct SeenEntry
+{
+    struct hashmap_entry ent;
+    char key[FLEX_ARRAY];
+};
+
+static int SeenCmp( const void* unused, const void* a, const void* b, const void* keydata )
+{
+    const struct SeenEntry* e1 = a;
+    const struct SeenEntry* e2 = b;
+    return strcmp( e1->key, keydata ? (const char*)keydata : e2->key );
+}
+
+static struct hashmap s_seen;
+static void(*s_pathcb)( const char*, const char* );
+
+static int BlobPathTree( const unsigned char* sha1, struct strbuf* base, const char* pathname, unsigned int mode, int stage, void* ctx )
+{
+    if( S_ISGITLINK( mode ) ) return 0;
+    struct strbuf key = STRBUF_INIT;
+    strbuf_addstr( &key, sha1_to_hex( sha1 ) );
+    strbuf_addch( &key, ' ' );
+    strbuf_addbuf( &key, base );
+    strbuf_addstr( &key, pathname );
+
+    unsigned int h = strhash( key.buf );
+    struct SeenEntry probe;
+    hashmap_entry_init( &probe, h );
+    int seen = hashmap_get( &s_seen, &probe, key.buf ) != NULL;
+    if( !seen )
+    {
+        struct SeenEntry* e;
+        FLEX_ALLOC_STR( e, key, key.buf );
+        hashmap_entry_init( e, h );
+        hashmap_add( &s_seen, e );
+        if( !S_ISDIR( mode ) )
+        {
+            s_pathcb( key.buf + 41, sha1_to_hex( sha1 ) );
+        }
+    }
+    strbuf_release( &key );
+    if( S_ISDIR( mode ) ) return seen ? 0 : READ_TREE_RECURSIVE;
+    return 0;
+}
+
+void GetBlobPathsFromRevs( struct rev_info* revs, void(*cb)( const char*, const char* ) )
+{
+    struct pathspec all;
+    memset( &all, 0, sizeof( all ) );
+    hashmap_init( &s_seen, SeenCmp, NULL, 0 );
+    s_pathcb = cb;
+    struct commit* commit;
+    while( ( commit = get_revision( revs ) ) != NULL )
+    {
+        read_tree_recursive( commit->tree, "", 0, 0, &all, BlobPathTree, NULL );
+    }
+    hashmap_free( &s_seen, 1 );
+}
+
+/* ---- object database / index helpers (git fat index-filter) ---- */
+
+void* ReadBlobHex( const char* hex, size_t* size )
+{
+    unsigned char sha1[20];
+    if( get_sha1_hex( hex, sha1 ) ) return NULL;
+    enum object_type type;
+    unsigned long sz;
+    void* ptr = read_sha1_file( sha1, &type, &sz );
+    if( !ptr || type != OBJ_BLOB )
+    {
+        free( ptr );
+        return NULL;
+    }
+    *size = sz;
+    return ptr;
+}
+
+int WriteBlob( const void* buf, size_t size, char hexout[41] )
+{
+    unsigned char sha1[20];
+    if( write_sha1_file( buf, size, "blob", sha1 ) ) return -1;
+    memcpy( hexout, sha1_to_hex( sha1 ), 41 );
+    return 0;
+}
+
+static struct lock_file index_lock;
+
+void IndexLock()
+{
+    hold_locked_index( &index_lock, LOCK_DIE_ON_ERROR );
+    if( read_cache() < 0 )
+    {
+        fprintf( stderr, "index file corrupt\n" );
+        exit( 1 );
+    }
+}
+
+void IndexWrite()
+{
+    if( write_locked_index( &the_index, &index_lock, COMMIT_LOCK ) )
+    {
+        fprintf( stderr, "Unable to write new index file\n" );
+        exit( 1 );
+    }
+}
+
+void IndexSetEntry( const char* path, unsigned int mode, const char* hex, int stage )
+{
+    unsigned char sha1[20];
+    if( get_sha1_hex( hex, sha1 ) )
+    {
+        fprintf( stderr, "invalid sha1 %s\n", hex );
+        exit( 1 );
+    }
+    struct cache_entry* ce = make_cache_entry( mode, sha1, path, stage, 0 );
+    if( !ce || add_cache_entry( ce, ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE ) )
+    {
+        fprintf( stderr, "Unable to update index entry %s\n", path );
+        exit( 1 );
+    }
+}
+
+void IndexReplaceBlobs( const char*(*cb)( const char*, unsigned int, const char* ) )
+{
+    struct Change { char* name; unsigned int mode; int stage; char hex[41]; };
+    struct Change* changes = NULL;
+    int nr = 0, alloc = 0;
+    for( int i=0; i<active_nr; i++ )
+    {
+        const struct cache_entry* ce = active_cache[i];
+        const char* newhex = cb( ce->name, ce->ce_mode, oid_to_hex( &ce->oid ) );
+        if( !newhex ) continue;
+        ALLOC_GROW( changes, nr + 1, alloc );
+        changes[nr].name = xstrdup( ce->name );
+        changes[nr].mode = ce->ce_mode;
+        changes[nr].stage = ce_stage( ce );
+        memcpy( changes[nr].hex, newhex, 41 );
+        nr++;
+    }
+    for( int i=0; i<nr; i++ )
+    {
+        IndexSetEntry( changes[i].name, changes[i].mode, changes[i].hex, changes[i].stage );
+        free( changes[i].name );
+    }
+    free( changes );
+}
+
+int IndexGetEntry( const char* path, unsigned int* mode, char hexout[41], int* stage )
+{
+    int len = strlen( path );
+    int pos = cache_name_pos( path, len );
+    if( pos < 0 ) pos = -pos - 1;
+    if( pos >= active_nr ) return 0;
+    const struct cache_entry* ce = active_cache[pos];
+    if( ce_namelen( ce ) != len || memcmp( ce->name, path, len ) ) return 0;
+    *mode = ce->ce_mode;
+    *stage = ce_stage( ce );
+    memcpy( hexout, oid_to_hex( &ce->oid ), 41 );
+    return 1;
 }
