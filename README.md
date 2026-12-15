@@ -20,3 +20,83 @@ single process. The only external binary being run is rsync.
 
 The aforementioned initial checkout takes only a few seconds in git-lard, the
 limiting factor being I/O throughput.
+
+For example, pulling a fresh clone with 2,000 fat files of 50 KB each from a
+local rsync store took about 0.3 s with git-lard versus 6.5 minutes with
+git-fat (measured with a Python 3 port of git-fat on Linux; most of git-fat's
+time goes into starting processes, so the original behaves similarly).
+
+Compatibility with git-fat
+--------------------------
+
+git-lard is a drop-in replacement and works with existing git-fat
+repositories:
+
+* Same placeholder format in git (`#$# git-fat <sha1> <size>`), including the
+  legacy format without the size (written when `GIT_FAT_VERSION=1` is set).
+* Same object store (`.git/fat/objects`) and the same `.gitfat` configuration
+  (`rsync.remote`, `rsync.sshuser`, `rsync.sshport`, `rsync.options`).
+* Same git filter configuration (`filter.fat.clean` / `filter.fat.smudge`
+  calling `git-fat`), which is why the binary is installed as `git-fat`.
+
+Building and installing
+-----------------------
+
+Requirements: a C/C++ compiler, make, OpenSSL and zlib development files, and
+rsync. On Ubuntu/Debian: `apt install build-essential libssl-dev zlib1g-dev rsync`.
+See README.macos and README.cygwin for macOS and Windows (Cygwin).
+
+    git submodule update --init
+    cd build
+    make release
+
+Copy the resulting `git-lard` binary somewhere in your `$PATH` **as `git-fat`**
+(e.g. `/usr/local/bin/git-fat`), replacing the Python script.
+
+Commands
+--------
+
+Use it exactly like git-fat, e.g. `git fat pull`.
+
+* `init [-r]` - configure the git filters (`-r` also in submodules).
+* `pull [--all | --history | <rev>] [--recurse-submodules] [-- <paths>...]` -
+  fetch missing fat objects and restore files. By default only files in the
+  current directory are considered. `--all` fetches objects referenced by any
+  ref, `--history` objects in the history of HEAD, `<rev>` objects in that
+  commit. Paths after `--` restrict which files are pulled (ignored with
+  `--all`, as in git-fat).
+* `push [--all]` - upload fat objects referenced by HEAD (or by all refs).
+* `checkout` - restore files whose objects are present locally.
+* `status [--all]` - list orphan (missing) and garbage (unreferenced) objects.
+* `gc` - delete unreferenced objects from `.git/fat/objects`.
+* `verify` - check that stored objects match their hashes.
+* `find <bytes>` - list paths in history with blobs larger than the given size.
+* `index-filter <filelist> [--manage-gitattributes]` - convert existing history
+  to fat files, used with
+  `git filter-branch --index-filter 'git fat index-filter <filelist>' --tag-name-filter cat -- --all`.
+* `submodule init|update [-r] [-i]` - run init or pull in submodules.
+
+Recent changes
+--------------
+
+* **Fixed: files not restored during git checkout on Linux.** The Linux
+  copy-on-write code expected a seekable input, but git feeds filters through
+  pipes, so the placeholder was always written instead of the file during
+  `git checkout`, `git reset`, `git stash` and similar. Filters now read their
+  input sequentially on all platforms; copy-on-write (`copy_file_range`) is
+  used only when both sides are regular files, including when `pull` and
+  `checkout` restore files.
+* **Fixed: adding large files used memory equal to the file size.** The clean
+  filter now streams the data into a temporary file in `.git/fat/objects` while
+  hashing it, then sets read-only permissions and renames it into place, as
+  git-fat does. Memory use is constant, an interrupted add cannot leave a
+  truncated object under a valid name, and write errors make the filter fail.
+* **Legacy placeholders** (`GIT_FAT_VERSION=1`, no size field) are now
+  recognised everywhere, and written when `GIT_FAT_VERSION=1` is set.
+  Placeholders are validated more strictly.
+* **`pull -- <paths>`** now honours the paths (they were ignored).
+* **`find` and `index-filter`** are now implemented (they printed `TODO`).
+  `find` uses git-fat's output format; paths with the same maximum size are
+  listed alphabetically (git-fat's order for those varies). `index-filter` rewrites history, so try it on a copy of the repository
+  first.
+* Restore errors in `pull`/`checkout` are now reported instead of ignored.
