@@ -102,15 +102,17 @@ Recent changes
 * **`pull` and `checkout` now exit with an error when a file cannot be
   restored.** The cached object is checked (regular file, expected size)
   before the working tree file is touched, so a damaged object no longer
-  leaves an empty file behind; if copying fails part way, the placeholder is
-  put back. The remaining files are still restored.
+  leaves an empty file behind. Files are restored into a temporary file that
+  replaces the placeholder only after it was written and closed successfully,
+  so a failed copy (e.g. disk full) leaves the placeholder untouched. The
+  remaining files are still restored.
 * **Restoring from a damaged object now fails** instead of silently writing a
   truncated file; the error suggests `git fat verify`.
 * **`index-filter` streams historical blobs** instead of loading each one into
   memory, so converting multi-GB files uses only a few MB of memory.
 * **`index-filter --manage-gitattributes`** never converts `.gitattributes`
-  files, and writes correct rules for paths containing spaces or glob
-  characters (`img/a b.png` becomes `img/a[[:space:]]b.png`,
-  `img/star*.png` becomes `img/star\*.png`). Plain paths are written as before.
+  files, and writes rules that match exactly the listed paths: paths with
+  whitespace or quotes are written C-style quoted (`"img/a b.png"`) and glob
+  characters are escaped (`img/star\*.png`). Plain paths are written as before.
 * **The size field of placeholders is validated strictly**, so only exactly
   what git-fat and git-lard write is recognised as a placeholder.

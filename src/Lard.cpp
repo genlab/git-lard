@@ -234,20 +234,48 @@ static bool IsAttributesFile( const std::string& path )
     return path == name || ( path.size() > name.size() && path.compare( path.size() - name.size() - 1, std::string::npos, "/" + name ) == 0 );
 }
 
-// Turns a path into a .gitattributes pattern that matches exactly that path. Whitespace ends a
-// pattern, so it becomes [[:space:]]; glob characters and a leading # or ! are escaped. This works
-// in all git versions (C-style quoted patterns need git 2.23+). Plain paths are left unchanged.
+// Turns a path into a .gitattributes pattern that matches exactly that path and nothing else.
+// Glob characters and a leading # or ! are escaped with a backslash. Paths containing whitespace,
+// control characters or double quotes are written C-style quoted ("..."), which git supports in
+// .gitattributes (including the git version git-lard is built against), so whitespace is matched
+// literally. Plain paths are left unchanged.
 static std::string AttributePattern( const std::string& path )
 {
-    std::string ret;
+    std::string pat;
+    bool quote = false;
     for( size_t i=0; i<path.size(); i++ )
     {
-        const char c = path[i];
-        if( c == ' ' || c == '\t' ) ret += "[[:space:]]";
-        else if( c == '*' || c == '?' || c == '[' || c == '\\' ) { ret += '\\'; ret += c; }
-        else if( i == 0 && ( c == '#' || c == '!' || c == '"' ) ) { ret += '\\'; ret += c; }
-        else ret += c;
+        const unsigned char c = path[i];
+        if( c == '*' || c == '?' || c == '[' || c == '\\' ) pat += '\\';
+        else if( i == 0 && ( c == '#' || c == '!' ) ) pat += '\\';
+        if( c <= ' ' || c == '"' || c == 0x7f ) quote = true;
+        pat += (char)c;
     }
+    if( !quote ) return pat;
+
+    std::string ret = "\"";
+    for( const unsigned char c : pat )
+    {
+        switch( c )
+        {
+        case '"': ret += "\\\""; break;
+        case '\\': ret += "\\\\"; break;
+        case '\t': ret += "\\t"; break;
+        case '\n': ret += "\\n"; break;
+        default:
+            if( c < ' ' || c == 0x7f )
+            {
+                char oct[5];
+                snprintf( oct, sizeof( oct ), "\\%03o", c );
+                ret += oct;
+            }
+            else
+            {
+                ret += (char)c;
+            }
+        }
+    }
+    ret += '"';
     return ret;
 }
 
