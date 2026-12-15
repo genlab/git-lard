@@ -77,7 +77,7 @@ int main( int argc, char** argv )
     }
     else if( CSTR( "checkout" ) )
     {
-        lard.Checkout();
+        if( !lard.Checkout() ) exit( 1 );
     }
     else if( CSTR( "find" ) )
     {
