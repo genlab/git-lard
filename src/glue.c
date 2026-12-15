@@ -391,38 +391,47 @@ int CheckoutFiles( struct CheckoutData(*cb)() )
                 break;
             }
 
-            /* Keep the placeholder so it can be put back if the copy fails. */
-            char placeholder[128];
-            ssize_t phlen = -1;
-            int out = open( data.to, O_RDWR );
-            if( out >= 0 ) phlen = pread( out, placeholder, sizeof( placeholder ), 0 );
-            if( out < 0 || phlen < 0 || ftruncate( out, 0 ) != 0 )
+            /* Copy into a temporary file next to the target and rename it over the placeholder
+               only after it was written and closed successfully. Any failure, including a
+               delayed write error reported by close(), leaves the placeholder untouched. */
+            struct stat sout;
+            if( lstat( data.to, &sout ) != 0 )
             {
-                fprintf( stderr, "Cannot write %s: %s\n", data.to, strerror( errno ) );
-                if( out >= 0 ) close( out );
+                fprintf( stderr, "Cannot stat %s: %s\n", data.to, strerror( errno ) );
+                close( in );
+                failed++;
+                break;
+            }
+            struct strbuf tmp = STRBUF_INIT;
+            const char* slash = strrchr( data.to, '/' );
+            if( slash ) strbuf_add( &tmp, data.to, slash - data.to + 1 );
+            strbuf_addstr( &tmp, ".git-lard-XXXXXX" );
+            int out = mkstemp( tmp.buf );
+            if( out < 0 )
+            {
+                fprintf( stderr, "Cannot create temporary file for %s: %s\n", data.to, strerror( errno ) );
+                strbuf_release( &tmp );
                 close( in );
                 failed++;
                 break;
             }
             uint64_t copied;
             int err = CopyFdToFd( in, out, &copied );
-            const int saved = errno;
+            int saved = errno;
             close( in );
-            if( err == 0 && data.size != SIZE_MAX && copied != data.size ) err = -1;
+            if( err == 0 && data.size != SIZE_MAX && copied != data.size ) { err = -1; saved = EIO; }
+            if( err == 0 && fchmod( out, sout.st_mode & 07777 ) != 0 ) { err = -1; saved = errno; }
+            if( close( out ) != 0 && err == 0 ) { err = -1; saved = errno; }
+            if( err == 0 && rename( tmp.buf, data.to ) != 0 ) { err = -1; saved = errno; }
             if( err != 0 )
             {
-                if( ftruncate( out, 0 ) != 0 || pwrite( out, placeholder, phlen, 0 ) != phlen )
-                {
-                    fprintf( stderr, "Could not put back placeholder of %s\n", data.to );
-                }
-            }
-            if( close( out ) != 0 && err == 0 ) err = -1;
-            if( err != 0 )
-            {
+                unlink( tmp.buf );
                 fprintf( stderr, "Error restoring %s: %s\n", data.to, strerror( saved ) );
+                strbuf_release( &tmp );
                 failed++;
                 break;
             }
+            strbuf_release( &tmp );
 
             struct stat st;
             lstat( ce->name, &st );
