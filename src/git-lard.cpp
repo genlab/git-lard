@@ -17,7 +17,7 @@ struct StdErrDebugCallback : public DebugLog::Callback
 
 void Usage()
 {
-    printf( "Usage: git lard [init|status|push|pull|gc|verify|checkout|find|index-filtered|submodule]\n" );
+    printf( "Usage: git lard [init|status|push|pull|gc|verify|checkout|find|index-filter|submodule]\n" );
     exit( 1 );
 }
 
@@ -85,8 +85,7 @@ int main( int argc, char** argv )
     }
     else if( CSTR( "index-filter" ) )
     {
-        printf( "TODO\n" );
-        exit( 1 );
+        lard.IndexFilter( argc-2, argv+2 );
     }
     else if( CSTR( "submodule" ) )
     {

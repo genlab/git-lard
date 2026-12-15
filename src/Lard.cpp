@@ -1,7 +1,11 @@
 #include <algorithm>
 #include <chrono>
 #include <fcntl.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <map>
+#include <set>
+#include <stdint.h>
 #include <sstream>
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,212 +176,359 @@ void Lard::Verify()
     }
 }
 
-static std::vector<const char*>* ptr_vec_str;
+static map_strsize* ptr_find_blobs;
+static std::map<std::string, std::set<size_t>>* ptr_find_paths;
 
+// Lists paths that held blobs larger than the threshold anywhere in history, in the same format
+// as git-fat, ready to be pasted into .gitattributes or fed to index-filter.
 void Lard::Find( int argc, char** argv )
 {
-    assert( argc > 0 );
-    const auto maxsize = atoi( argv[0] );
-    const auto blobsizes = GenLargeBlobs( maxsize );
+    if( argc < 1 )
+    {
+        fprintf( stderr, "Usage: git fat find <size in bytes>\n" );
+        exit( 1 );
+    }
+    const auto threshold = strtoull( argv[0], nullptr, 10 );
+    auto blobsizes = GenLargeBlobs( threshold );
     const auto time0 = std::chrono::high_resolution_clock::now();
 
-    std::vector<const char*> revlist;
-    ptr_vec_str = &revlist;
+    std::map<std::string, std::set<size_t>> pathsizes;
+    ptr_find_blobs = &blobsizes;
+    ptr_find_paths = &pathsizes;
 
-    auto cb = []( char* ptr ) {
-        ptr_vec_str->emplace_back( Buffer::Store( ptr ) );
+    auto cb = []( const char* path, const char* sha1 ) {
+        auto it = ptr_find_blobs->find( sha1 );
+        if( it != ptr_find_blobs->end() )
+        {
+            (*ptr_find_paths)[path].insert( it->second );
+        }
     };
 
     rev_info* revs = NewRevInfo();
     AddRevAll( revs );
     PrepareRevWalk( revs );
-    GetCommitList( revs, cb );
+    GetBlobPathsFromRevs( revs, cb );
     FreeRevs( revs );
 
-    DBGPRINT( "Rev walk found " << revlist.size() << " commits" );
+    const auto time1 = std::chrono::high_resolution_clock::now();
+    DBGPRINT( "Found " << pathsizes.size() << " paths [elapsed: " << std::chrono::duration_cast<std::chrono::milliseconds>( time1 - time0 ).count() << "ms]" );
 
-    printf( "TODO\n" );
+    std::vector<std::pair<const std::string*, const std::set<size_t>*>> sorted;
+    size_t maxlen = 0;
+    for( auto& v : pathsizes )
+    {
+        sorted.emplace_back( &v.first, &v.second );
+        maxlen = std::max( maxlen, v.first.size() );
+    }
+    std::stable_sort( sorted.begin(), sorted.end(), []( const auto& a, const auto& b ) { return *a.second->rbegin() > *b.second->rbegin(); } );
+    for( auto& v : sorted )
+    {
+        printf( "%-*s filter=fat -text # %10zu %zu\n", (int)maxlen, v.first->c_str(), *v.second->rbegin(), v.second->size() );
+    }
+}
+
+static std::set<std::string>* ptr_filter_files;
+static Lard* ptr_lard;
+static std::string* ptr_index_filter_dir;
+
+// For use with: git filter-branch --index-filter 'git fat index-filter <filelist> [--manage-gitattributes]'
+// Replaces the listed files in the index with git-fat placeholders, caching results per blob.
+void Lard::IndexFilter( int argc, char** argv )
+{
+    if( argc < 1 )
+    {
+        fprintf( stderr, "Usage: git fat index-filter <filelist> [--manage-gitattributes]\n" );
+        exit( 1 );
+    }
+    Setup();
+    const bool manageAttributes = checkarg( argc, argv, "--manage-gitattributes" ) != -1;
+
+    FILE* lf = fopen( argv[0], "rb" );
+    if( !lf )
+    {
+        fprintf( stderr, "Cannot open %s\n", argv[0] );
+        exit( 1 );
+    }
+    std::set<std::string> files;
+    std::vector<std::string> fileOrder;
+    char line[4096];
+    while( fgets( line, sizeof( line ), lf ) )
+    {
+        std::string l( line );
+        const auto b = l.find_first_not_of( " \t\r\n" );
+        if( b == std::string::npos ) continue;
+        const auto e = l.find_last_not_of( " \t\r\n" );
+        l = l.substr( b, e - b + 1 );
+        if( files.insert( l ).second ) fileOrder.emplace_back( l );
+    }
+    fclose( lf );
+
+    std::string cacheDir = m_gitdir + "/fat/index-filter";
+    CreateDirStruct( cacheDir );
+
+    ptr_filter_files = &files;
+    ptr_lard = this;
+    ptr_index_filter_dir = &cacheDir;
+
+    IndexLock();
+
+    auto cb = []( const char* name, unsigned int mode, const char* hex ) -> const char* {
+        if( ptr_filter_files->find( name ) == ptr_filter_files->end() ) return nullptr;
+        if( S_ISLNK( mode ) ) return nullptr;
+
+        static char cleaned[41];
+        const std::string hashfile = *ptr_index_filter_dir + "/" + hex;
+        if( FILE* f = fopen( hashfile.c_str(), "rb" ) )
+        {
+            const bool ok = fread( cleaned, 1, 40, f ) == 40;
+            fclose( f );
+            if( ok )
+            {
+                cleaned[40] = '\0';
+                return cleaned;
+            }
+        }
+
+        size_t size;
+        char* data = (char*)ReadBlobHex( hex, &size );
+        if( !data )
+        {
+            fprintf( stderr, "Cannot read blob %s (%s)\n", hex, name );
+            exit( 1 );
+        }
+        FILE* in = fmemopen( data, size, "rb" );
+        char* outbuf = nullptr;
+        size_t outsize = 0;
+        FILE* out = open_memstream( &outbuf, &outsize );
+        if( size == 0 )
+        {
+            // fmemopen rejects zero-sized buffers on some platforms
+            if( in ) fclose( in );
+            in = fopen( "/dev/null", "rb" );
+        }
+        if( !in || !out || !ptr_lard->FilterClean( in, out ) )
+        {
+            fprintf( stderr, "Cannot clean %s\n", name );
+            exit( 1 );
+        }
+        fclose( in );
+        fclose( out );
+        free( data );
+
+        if( WriteBlob( outbuf, outsize, cleaned ) != 0 )
+        {
+            fprintf( stderr, "Cannot write blob for %s\n", name );
+            exit( 1 );
+        }
+        free( outbuf );
+
+        if( FILE* f = fopen( hashfile.c_str(), "wb" ) )
+        {
+            fprintf( f, "%s\n", cleaned );
+            fclose( f );
+        }
+        return cleaned;
+    };
+
+    IndexReplaceBlobs( cb );
+
+    if( manageAttributes )
+    {
+        unsigned int mode = 0100644;
+        int stage = 0;
+        char hex[41];
+        std::string content;
+        if( IndexGetEntry( ".gitattributes", &mode, hex, &stage ) )
+        {
+            size_t size;
+            char* data = (char*)ReadBlobHex( hex, &size );
+            if( data )
+            {
+                content.assign( data, size );
+                free( data );
+            }
+            // git-fat rewrites the file line by line (splitlines + "\n".join)
+            if( !content.empty() && content.back() == '\n' ) content.pop_back();
+            if( !content.empty() ) content += '\n';
+        }
+        for( auto& f : fileOrder )
+        {
+            const auto sp = f.find_first_of( " \t" );
+            content += f.substr( 0, sp ) + " filter=fat -text\n";
+        }
+        char newhex[41];
+        if( WriteBlob( content.data(), content.size(), newhex ) != 0 )
+        {
+            fprintf( stderr, "Cannot write .gitattributes blob\n" );
+            exit( 1 );
+        }
+        IndexSetEntry( ".gitattributes", mode, newhex, stage );
+    }
+
+    IndexWrite();
 }
 
 // file content -> fat-sha-magic
 void Lard::Clean()
 {
     Setup();
-    FilterClean( stdin, stdout );
+    if( !FilterClean( stdin, stdout ) ) exit( 1 );
 }
 
-void Lard::FilterClean( FILE* in, FILE* out )
+// Streams the input into a temporary file in the object store while hashing it, then moves it
+// into place atomically. Memory use is constant regardless of file size.
+bool Lard::FilterClean( FILE* in, FILE* out )
 {
-    size_t size = 0;
+    enum { ChunkSize = 1024 * 1024 };
+    std::vector<char> buf( ChunkSize );
 
-    enum { ChunkSize = 4 * 1024 * 1024 };
-    char* buf = new char[ChunkSize];
-    size_t len = fread( buf, 1, ChunkSize, in );
-    if( len == GitFatMagic )
+    size_t len = fread( buf.data(), 1, ChunkSize, in );
+
+    // Working tree file is an unsmudged placeholder: pass it through unchanged.
+    if( IsFatMagicLen( len ) && feof( in ) )
     {
         const char* sha1;
-        if( Decode( buf, sha1, size ) )
+        size_t size;
+        if( Decode( buf.data(), len, sha1, size ) )
         {
-            fwrite( buf, 1, GitFatMagic, out );
-            delete[] buf;
-            return;
+            return fwrite( buf.data(), 1, len, out ) == len && fflush( out ) == 0;
         }
     }
 
-    std::vector<const char*> payload;
+    std::string tmpl = m_objdir + "/tmpXXXXXX";
+    std::vector<char> tmpname( tmpl.begin(), tmpl.end() );
+    tmpname.push_back( '\0' );
+    int fd = mkstemp( tmpname.data() );
+    if( fd < 0 )
+    {
+        fprintf( stderr, "git-lard filter-clean: cannot create temporary file in %s: %s\n", m_objdir.c_str(), strerror( errno ) );
+        return false;
+    }
 
     SHA_CTX ctx;
     SHA1_Init( &ctx );
-
-    size += len;
-    SHA1_Update( &ctx, buf, len );
-    payload.emplace_back( buf );
-    while( len == ChunkSize )
+    size_t size = 0;
+    bool ok = true;
+    for(;;)
     {
-        buf = new char[ChunkSize];
-        len = fread( buf, 1, ChunkSize, in );
-        size += len;
-        SHA1_Update( &ctx, buf, len );
-        payload.emplace_back( buf );
+        if( len > 0 )
+        {
+            SHA1_Update( &ctx, buf.data(), len );
+            size += len;
+            const char* p = buf.data();
+            size_t left = len;
+            while( left > 0 )
+            {
+                ssize_t w = write( fd, p, left );
+                if( w < 0 )
+                {
+                    if( errno == EINTR ) continue;
+                    ok = false;
+                    break;
+                }
+                p += w;
+                left -= w;
+            }
+            if( !ok ) break;
+        }
+        if( len < ChunkSize )
+        {
+            if( ferror( in ) ) ok = false;
+            break;
+        }
+        len = fread( buf.data(), 1, ChunkSize, in );
+    }
+    if( close( fd ) != 0 ) ok = false;
+    if( !ok )
+    {
+        fprintf( stderr, "git-lard filter-clean: error writing %s: %s\n", tmpname.data(), strerror( errno ) );
+        unlink( tmpname.data() );
+        return false;
     }
 
     unsigned char sha1[20];
     SHA1_Final( sha1, &ctx );
-
     const char* hex = Sha1ToHex( sha1 );
-    const char* encoded = Encode( hex, size );
-    fwrite( encoded, 1, GitFatMagic, out );
-
     auto path = GetObjectFn( hex );
-    if( !Exists( path ) )
+
+    if( Exists( path ) )
     {
-        DBGPRINT( "Caching file to " << path );
-        FILE* cache = fopen( path, "wb" );
-        assert( cache );
-        for( auto& ptr : payload )
+        DBGPRINT( "git-lard filter-clean: cache already exists " << path );
+        unlink( tmpname.data() );
+    }
+    else
+    {
+        const mode_t mask = umask( 0 );
+        umask( mask );
+        chmod( tmpname.data(), 0444 & ~mask );
+        if( rename( tmpname.data(), path ) != 0 )
         {
-            auto s = std::min<size_t>( size, ChunkSize );
-            fwrite( ptr, 1, s, cache );
-            size -= s;
+            fprintf( stderr, "git-lard filter-clean: cannot move object to %s: %s\n", path, strerror( errno ) );
+            unlink( tmpname.data() );
+            return false;
         }
-        fclose( cache );
-        assert( size == 0 );
+        DBGPRINT( "git-lard filter-clean: caching to " << path );
     }
 
-    for( auto& ptr : payload )
-    {
-        delete[] ptr;
-    }
+    size_t enclen;
+    const char* encoded = Encode( hex, size, enclen );
+    return fwrite( encoded, 1, enclen, out ) == enclen && fflush( out ) == 0;
 }
 
 // fat-sha-magic -> file content
+// Git feeds filters through pipes, so stdin cannot be seeked; read it sequentially.
 void Lard::Smudge()
 {
     enum { ChunkSize = 64 * 1024 };
 
     Setup();
 
+    char buf[ChunkSize];
+    size_t len = fread( buf, 1, ChunkSize, stdin );
+
     const char* sha1;
     size_t size;
-
-#ifdef __linux__
-    bool done = false;
-    fseek( stdin, 0, SEEK_END );
-    const auto len = ftell( stdin );
-    if( len == GitFatMagic )
+    if( IsFatMagicLen( len ) && feof( stdin ) && Decode( buf, len, sha1, size ) )
     {
-        char buf[GitFatMagic];
-        fseek( stdin, 0, SEEK_SET );
-        fread( buf, 1, GitFatMagic, stdin );
-        if( Decode( buf, sha1, size ) )
+        auto fn = GetObjectFn( sha1 );
+        int srcfd = open( fn, O_RDONLY );
+        if( srcfd >= 0 )
         {
-            auto fn = GetObjectFn( sha1 );
-            auto srcfd = open( fn, O_RDONLY );
-            if( srcfd >= 0 )
+            fflush( stdout );
+            uint64_t copied;
+            int err = CopyFdToFd( srcfd, fileno( stdout ), &copied );
+            close( srcfd );
+            if( err != 0 )
             {
-                while( size > 0 )
-                {
-                    const auto rd = copy_file_range( srcfd, nullptr, fileno( stdout ), nullptr, size, 0 );
-                    if( rd <= 0 ) break;
-                    size -= rd;
-                }
-                close( srcfd );
-
-                if( size == 0 )
-                {
-                    done = true;
-                    DBGPRINT( "git-lard filter-smudge: restoring from " << fn );
-                }
-                else
-                {
-                    DBGPRINT( "git-lard filter-smudge: invalid size of " << fn );
-                }
+                fprintf( stderr, "git-lard filter-smudge: error restoring from %s: %s\n", fn, strerror( errno ) );
+                exit( 1 );
+            }
+            if( size != SIZE_MAX && copied != size )
+            {
+                DBGPRINT( "git-lard filter-smudge: invalid size of " << fn << " (expected " << size << ", got " << copied << ")" );
+            }
+            else
+            {
+                DBGPRINT( "git-lard filter-smudge: restoring from " << fn );
             }
         }
+        else
+        {
+            DBGPRINT( "git-lard filter-smudge: fat object missing " << fn );
+            fwrite( buf, 1, len, stdout );
+        }
     }
-    if( !done )
+    else
     {
-        fseek( stdin, 0, SEEK_SET );
-        char buf[ChunkSize];
-        auto len = fread( buf, 1, ChunkSize, stdin );
         fwrite( buf, 1, len, stdout );
         while( len == ChunkSize )
         {
             len = fread( buf, 1, ChunkSize, stdin );
             fwrite( buf, 1, len, stdout );
         }
-
         DBGPRINT( "git-lard filter-smudge: not a managed file" );
     }
-#else
-    char buf[ChunkSize];
-    auto len = fread( buf, 1, ChunkSize, stdin );
-
-    if( len == GitFatMagic && Decode( buf, sha1, size ) )
-    {
-        auto fn = GetObjectFn( sha1 );
-        FILE* f = fopen( fn, "rb" );
-        if( f )
-        {
-            size_t read_size = 0;
-            do
-            {
-                len = fread( buf, 1, ChunkSize, f );
-                fwrite( buf, 1, len, stdout );
-                read_size += len;
-            }
-            while( len == ChunkSize );
-
-            fclose( f );
-
-            if( size == read_size )
-            {
-                DBGPRINT( "git-lard filter-smudge: restoring from " << fn );
-            }
-            else
-            {
-                DBGPRINT( "git-lard filter-smudge: invalid size of " << fn << " (expected " << size << ", got " << read_size <<")" );
-            }
-        }
-        else
-        {
-            DBGPRINT( "git-lard filter-smudge: fat object missing " << fn );
-            fwrite( buf, 1, GitFatMagic, stdout );
-        }
-    }
-    else
-    {
-        fwrite( buf, 1, len, stdout );
-        do
-        {
-            len = fread( buf, 1, ChunkSize, stdin );
-            fwrite( buf, 1, len, stdout );
-        }
-        while( len == ChunkSize );
-
-        DBGPRINT( "git-lard filter-smudge: not a managed file" );
-    }
-#endif
+    if( fflush( stdout ) != 0 ) exit( 1 );
 }
 
 void Lard::Checkout()
@@ -390,7 +541,7 @@ void Lard::Checkout()
     static int objbufskip = objbufptr - objbuf;
 
     AssertInitDone();
-    ParsePathspec( m_prefix.c_str() );
+    ParsePathspec( m_prefix.c_str(), nullptr );
     if( ReadCache() < 0 )
     {
         fprintf( stderr, "index file corrupt\n" );
@@ -478,7 +629,7 @@ void Lard::Pull( int argc, char** argv )
     const char* rev = nullptr;
 
     int n;
-    for( int n=0; n<argc; n++ )
+    for( n=0; n<argc; n++ )
     {
         if( *argv[n] == '-' )
         {
@@ -520,11 +671,23 @@ void Lard::Pull( int argc, char** argv )
 
     DBGPRINT( "Rev: " << ( rev ? rev : "(none)" ) << ", all: " << all );
 
+    // Paths after "--" restrict which placeholders are pulled (ignored with --all, like git-fat).
+    std::vector<const char*> patterns;
+    for( ; n<argc; n++ ) patterns.emplace_back( argv[n] );
+    patterns.emplace_back( nullptr );
+    const char** pspec = patterns.size() > 1 ? patterns.data() : nullptr;
+
     const auto catalog = ListDirectory( m_objdir );
-    const auto referenced = rsyncCwd ? ReferencedObjectsCwd()
-                                     : ReferencedObjects( all, nowalk, rev );
+    auto referenced = rsyncCwd ? ReferencedObjectsCwd( pspec )
+                               : ReferencedObjects( all, nowalk, rev );
+    if( !rsyncCwd && !all && pspec )
+    {
+        const auto matched = ReferencedObjectsCwd( pspec );
+        set_str filtered;
+        for( auto& v : Intersect( referenced, matched ) ) filtered.emplace( v );
+        referenced = std::move( filtered );
+    }
     const auto orphans = RelativeComplement( referenced, catalog );
-    // TODO: match orphans against patterns (in argv, if n<argc)
 
     const auto cmd = GetRsyncCommand( false );
     bool ret = ExecuteRsync( cmd, orphans );
@@ -593,54 +756,80 @@ const char* Lard::Sha1ToHex( const unsigned char sha1[20] ) const
     return ret;
 }
 
-bool Lard::Decode( const char* data, const char*& sha1, size_t& size, bool errOnFail )
+static bool IsHex40( const char* p )
+{
+    for( int i=0; i<40; i++ )
+    {
+        const char c = p[i];
+        if( !( ( c >= '0' && c <= '9' ) || ( c >= 'a' && c <= 'f' ) ) ) return false;
+    }
+    return true;
+}
+
+bool Lard::Decode( const char* data, size_t len, const char*& sha1, size_t& size )
 {
     enum { MagicLen = 12 };
     static const char magic[MagicLen+1] = "#$# git-fat ";
     static char retbuf[41] = {};
 
-    if( memcmp( data, magic, MagicLen ) == 0 )
+    if( !IsFatMagicLen( len ) || memcmp( data, magic, MagicLen ) != 0 || !IsHex40( data + MagicLen ) ) return false;
+
+    if( len == GitFatMagic )
     {
-        memcpy( retbuf, data + MagicLen, 40 );
-        sha1 = retbuf;
-        size = atoi( data + MagicLen + 41 );
-        DBGPRINT( "Decoded git-fat string: hash " << sha1 << ", size: " << size );
-        return true;
-    }
-    else if( errOnFail )
-    {
-        char buf[128];
-        sprintf( buf, "Could not decode %.*s", GitFatMagic, data );
-        DBGPRINT( buf );
-        exit( 1 );
+        // "#$# git-fat <40 hex> <%20d>\n"
+        if( data[MagicLen+40] != ' ' || data[GitFatMagic-1] != '\n' ) return false;
+        char num[21];
+        memcpy( num, data + MagicLen + 41, 20 );
+        num[20] = '\0';
+        size = strtoull( num, nullptr, 10 );
     }
     else
     {
-        return false;
+        // legacy "#$# git-fat <40 hex>\n"
+        if( data[GitFatMagicV1-1] != '\n' ) return false;
+        size = SIZE_MAX;
     }
+
+    memcpy( retbuf, data + MagicLen, 40 );
+    sha1 = retbuf;
+    DBGPRINT( "Decoded git-fat string: hash " << sha1 << ", size: " << size );
+    return true;
 }
 
-const char* Lard::Encode( const char* sha1, size_t size )
+// GIT_FAT_VERSION=1 selects the legacy format, same as git-fat.
+const char* Lard::Encode( const char* sha1, size_t size, size_t& len )
 {
     static char ret[GitFatMagic+1];
-    sprintf( ret, "#$# git-fat %s %20zu\n", sha1, size );
+    const char* ver = getenv( "GIT_FAT_VERSION" );
+    if( ver && strcmp( ver, "1" ) == 0 )
+    {
+        sprintf( ret, "#$# git-fat %s\n", sha1 );
+        len = GitFatMagicV1;
+    }
+    else
+    {
+        sprintf( ret, "#$# git-fat %s %20zu\n", sha1, size );
+        len = GitFatMagic;
+    }
     return ret;
 }
 
 const char* Lard::GetFatObjectSha1( const char* fn )
 {
     struct stat sb;
-    if( stat( fn, &sb ) != 0 ) return nullptr;
-    if( sb.st_size != GitFatMagic ) return nullptr;
+    if( lstat( fn, &sb ) != 0 ) return nullptr;
+    if( !S_ISREG( sb.st_mode ) || !IsFatMagicLen( sb.st_size ) ) return nullptr;
 
     char buf[GitFatMagic];
     FILE* f = fopen( fn, "rb" );
-    verify( fread( buf, 1, GitFatMagic, f ) == GitFatMagic );
+    if( !f ) return nullptr;
+    const size_t len = fread( buf, 1, sb.st_size, f );
     fclose( f );
+    if( len != (size_t)sb.st_size ) return nullptr;
 
     size_t size;
     const char* sha1;
-    if( !Decode( buf, sha1, size ) )
+    if( !Decode( buf, len, sha1, size ) )
         return nullptr;
 
     return sha1;
@@ -785,9 +974,9 @@ set_str Lard::ReferencedObjects( bool all, bool nowalk, const char* rev )
     return ret;
 }
 
-set_str Lard::ReferencedObjectsCwd()
+set_str Lard::ReferencedObjectsCwd( const char** patterns )
 {
-    ParsePathspec( m_prefix.c_str() );
+    ParsePathspec( m_prefix.c_str(), patterns );
     if( ReadCache() < 0 )
     {
         fprintf( stderr, "index file corrupt\n" );
@@ -809,9 +998,9 @@ set_str Lard::ReferencedObjectsCwd()
 
 static size_t s_glb_numblobs;
 static size_t s_glb_numlarge;
-static size_t s_glb_threshold;
+static uint64_t s_glb_threshold;
 
-map_strsize Lard::GenLargeBlobs( int threshold )
+map_strsize Lard::GenLargeBlobs( uint64_t threshold )
 {
     map_strsize ret;
     ptr_map_strsize = &ret;
@@ -821,7 +1010,7 @@ map_strsize Lard::GenLargeBlobs( int threshold )
 
     auto cb = []( char* ptr, size_t size ) {
         s_glb_numblobs++;
-        if( size >= s_glb_threshold )
+        if( size > s_glb_threshold )
         {
             s_glb_numlarge++;
             assert( ptr_map_strsize->find( ptr ) == ptr_map_strsize->end() );
@@ -837,7 +1026,7 @@ map_strsize Lard::GenLargeBlobs( int threshold )
     FreeRevs( revs );
     const auto time1 = std::chrono::high_resolution_clock::now();
 
-    DBGPRINT( s_glb_numlarge << " of " << s_glb_numblobs << " blobs are >= " << threshold << " bytes [elapsed: " << std::chrono::duration_cast<std::chrono::milliseconds>( time1 - time0 ).count() << "ms]" );
+    DBGPRINT( s_glb_numlarge << " of " << s_glb_numblobs << " blobs are > " << threshold << " bytes [elapsed: " << std::chrono::duration_cast<std::chrono::milliseconds>( time1 - time0 ).count() << "ms]" );
 
     return ret;
 }
