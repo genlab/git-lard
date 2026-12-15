@@ -8,6 +8,7 @@ extern "C" {
 #include <stdint.h>
 
 #include <stddef.h>
+#include <sys/types.h>
 
 /* "#$# git-fat <sha1> <size, %20d>\n" (current, v2) */
 enum { GitFatMagic = 74 };
@@ -19,6 +20,7 @@ static inline int IsFatMagicLen( size_t len ) { return len == GitFatMagic || len
 struct rev_info;
 struct commit;
 struct config_set;
+struct git_istream;
 
 const char* SetupGitDirectory();
 const char* GetGitDir();
@@ -57,6 +59,10 @@ void GetBlobPathsFromRevs( struct rev_info* revs, void(*cb)( const char*, const 
 
 /* Object database / index helpers for index-filter */
 void* ReadBlobHex( const char* hex, size_t* size );
+/* Streaming blob reader: open returns NULL on error; read returns bytes read, 0 at end, -1 on error */
+struct git_istream* OpenBlobStream( const char* hex, size_t* size );
+ssize_t ReadBlobStream( struct git_istream* st, char* buf, size_t len );
+void CloseBlobStream( struct git_istream* st );
 int WriteBlob( const void* buf, size_t size, char hexout[41] );
 void IndexLock();
 void IndexWrite();
@@ -73,11 +79,13 @@ struct CheckoutData
 {
     const char* from;
     const char* to;
+    size_t size;   /* expected size, or SIZE_MAX if unknown (legacy placeholder) */
 };
 
 int ReadCache();
 void ListFiles( void(*cb)( const char*, const char*, const char* ) );
-void CheckoutFiles( struct CheckoutData(*cb)() );
+/* Returns the number of files that could not be restored. */
+int CheckoutFiles( struct CheckoutData(*cb)() );
 
 const char* GetSha1( const char* name );
 

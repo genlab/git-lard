@@ -99,4 +99,18 @@ Recent changes
   `find` uses git-fat's output format; paths with the same maximum size are
   listed alphabetically (git-fat's order for those varies). `index-filter` rewrites history, so try it on a copy of the repository
   first.
-* Restore errors in `pull`/`checkout` are now reported instead of ignored.
+* **`pull` and `checkout` now exit with an error when a file cannot be
+  restored.** The cached object is checked (regular file, expected size)
+  before the working tree file is touched, so a damaged object no longer
+  leaves an empty file behind; if copying fails part way, the placeholder is
+  put back. The remaining files are still restored.
+* **Restoring from a damaged object now fails** instead of silently writing a
+  truncated file; the error suggests `git fat verify`.
+* **`index-filter` streams historical blobs** instead of loading each one into
+  memory, so converting multi-GB files uses only a few MB of memory.
+* **`index-filter --manage-gitattributes`** never converts `.gitattributes`
+  files, and writes correct rules for paths containing spaces or glob
+  characters (`img/a b.png` becomes `img/a[[:space:]]b.png`,
+  `img/star*.png` becomes `img/star\*.png`). Plain paths are written as before.
+* **The size field of placeholders is validated strictly**, so only exactly
+  what git-fat and git-lard write is recognised as a placeholder.

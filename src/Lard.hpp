@@ -1,7 +1,9 @@
 #ifndef __LARD_HPP__
 #define __LARD_HPP__
 
+#include <functional>
 #include <stdint.h>
+#include <sys/types.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,6 +17,9 @@ using map_strsize = std::unordered_map<const char*, size_t, StringHelpers::hash,
 class Lard
 {
 public:
+    // read( buf, len ) returns bytes read, 0 at end of input, -1 on error
+    using ReadFn = std::function<ssize_t( char*, size_t )>;
+
     Lard( const char* commandName );
     ~Lard();
 
@@ -25,7 +30,7 @@ public:
     void Find( int argc, char** argv );
     void Clean();
     void Smudge();
-    void Checkout();
+    bool Checkout();
     void Pull( int argc, char** argv );
     void Push( int argc, char** argv );
     void IndexFilter( int argc, char** argv );
@@ -37,7 +42,7 @@ private:
     bool IsInitDone();
     void AssertInitDone();
 
-    bool FilterClean( FILE* in, FILE* out );
+    bool FilterClean( const ReadFn& read, FILE* out );
     void SubmoduleUpdate( bool recurse = false );
     void SubmoduleInit( bool recurse = false );
     void ExecuteOnSubmodules( char** args, const char* msg );
@@ -49,7 +54,7 @@ private:
     // size is set to SIZE_MAX for legacy (v1) placeholders, which do not record it
     static bool Decode( const char* data, size_t len, const char*& sha1, size_t& size );
     static const char* Encode( const char* sha1, size_t size, size_t& len );
-    static const char* GetFatObjectSha1( const char* fn );
+    static const char* GetFatObjectSha1( const char* fn, size_t* size = nullptr );
     const char* GetObjectFn( const char* sha1 ) const;
 
     std::vector<const char*> GetRsyncCommand( bool push ) const;

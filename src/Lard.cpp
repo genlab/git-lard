@@ -227,6 +227,30 @@ void Lard::Find( int argc, char** argv )
     }
 }
 
+// .gitattributes files are never converted, so attribute rules stay readable by git.
+static bool IsAttributesFile( const std::string& path )
+{
+    static const std::string name = ".gitattributes";
+    return path == name || ( path.size() > name.size() && path.compare( path.size() - name.size() - 1, std::string::npos, "/" + name ) == 0 );
+}
+
+// Turns a path into a .gitattributes pattern that matches exactly that path. Whitespace ends a
+// pattern, so it becomes [[:space:]]; glob characters and a leading # or ! are escaped. This works
+// in all git versions (C-style quoted patterns need git 2.23+). Plain paths are left unchanged.
+static std::string AttributePattern( const std::string& path )
+{
+    std::string ret;
+    for( size_t i=0; i<path.size(); i++ )
+    {
+        const char c = path[i];
+        if( c == ' ' || c == '\t' ) ret += "[[:space:]]";
+        else if( c == '*' || c == '?' || c == '[' || c == '\\' ) { ret += '\\'; ret += c; }
+        else if( i == 0 && ( c == '#' || c == '!' || c == '"' ) ) { ret += '\\'; ret += c; }
+        else ret += c;
+    }
+    return ret;
+}
+
 static std::set<std::string>* ptr_filter_files;
 static Lard* ptr_lard;
 static std::string* ptr_index_filter_dir;
@@ -275,6 +299,7 @@ void Lard::IndexFilter( int argc, char** argv )
     auto cb = []( const char* name, unsigned int mode, const char* hex ) -> const char* {
         if( ptr_filter_files->find( name ) == ptr_filter_files->end() ) return nullptr;
         if( S_ISLNK( mode ) ) return nullptr;
+        if( IsAttributesFile( name ) ) return nullptr;
 
         static char cleaned[41];
         const std::string hashfile = *ptr_index_filter_dir + "/" + hex;
@@ -289,31 +314,25 @@ void Lard::IndexFilter( int argc, char** argv )
             }
         }
 
+        // Stream the blob so that large historical files are never held in memory.
         size_t size;
-        char* data = (char*)ReadBlobHex( hex, &size );
-        if( !data )
+        git_istream* st = OpenBlobStream( hex, &size );
+        if( !st )
         {
             fprintf( stderr, "Cannot read blob %s (%s)\n", hex, name );
             exit( 1 );
         }
-        FILE* in = fmemopen( data, size, "rb" );
         char* outbuf = nullptr;
         size_t outsize = 0;
         FILE* out = open_memstream( &outbuf, &outsize );
-        if( size == 0 )
-        {
-            // fmemopen rejects zero-sized buffers on some platforms
-            if( in ) fclose( in );
-            in = fopen( "/dev/null", "rb" );
-        }
-        if( !in || !out || !ptr_lard->FilterClean( in, out ) )
+        auto reader = [st]( char* buf, size_t len ) -> ssize_t { return ReadBlobStream( st, buf, len ); };
+        if( !out || !ptr_lard->FilterClean( reader, out ) )
         {
             fprintf( stderr, "Cannot clean %s\n", name );
             exit( 1 );
         }
-        fclose( in );
+        CloseBlobStream( st );
         fclose( out );
-        free( data );
 
         if( WriteBlob( outbuf, outsize, cleaned ) != 0 )
         {
@@ -353,8 +372,8 @@ void Lard::IndexFilter( int argc, char** argv )
         }
         for( auto& f : fileOrder )
         {
-            const auto sp = f.find_first_of( " \t" );
-            content += f.substr( 0, sp ) + " filter=fat -text\n";
+            if( IsAttributesFile( f ) ) continue;
+            content += AttributePattern( f ) + " filter=fat -text\n";
         }
         char newhex[41];
         if( WriteBlob( content.data(), content.size(), newhex ) != 0 )
@@ -372,20 +391,45 @@ void Lard::IndexFilter( int argc, char** argv )
 void Lard::Clean()
 {
     Setup();
-    if( !FilterClean( stdin, stdout ) ) exit( 1 );
+    auto reader = []( char* buf, size_t len ) -> ssize_t {
+        const size_t r = fread( buf, 1, len, stdin );
+        return ( r == 0 && ferror( stdin ) ) ? -1 : (ssize_t)r;
+    };
+    if( !FilterClean( reader, stdout ) ) exit( 1 );
 }
 
 // Streams the input into a temporary file in the object store while hashing it, then moves it
 // into place atomically. Memory use is constant regardless of file size.
-bool Lard::FilterClean( FILE* in, FILE* out )
+// Fills buf completely unless the input ends. Returns bytes read (less than len only at the end of
+// input), or -1 on error.
+static ssize_t ReadFull( const Lard::ReadFn& read, char* buf, size_t len )
+{
+    size_t total = 0;
+    while( total < len )
+    {
+        const ssize_t r = read( buf + total, len - total );
+        if( r < 0 ) return -1;
+        if( r == 0 ) break;
+        total += r;
+    }
+    return total;
+}
+
+bool Lard::FilterClean( const ReadFn& read, FILE* out )
 {
     enum { ChunkSize = 1024 * 1024 };
     std::vector<char> buf( ChunkSize );
 
-    size_t len = fread( buf.data(), 1, ChunkSize, in );
+    ssize_t rd = ReadFull( read, buf.data(), ChunkSize );
+    if( rd < 0 )
+    {
+        fprintf( stderr, "git-lard filter-clean: error reading input\n" );
+        return false;
+    }
+    size_t len = rd;
 
     // Working tree file is an unsmudged placeholder: pass it through unchanged.
-    if( IsFatMagicLen( len ) && feof( in ) )
+    if( IsFatMagicLen( len ) )
     {
         const char* sha1;
         size_t size;
@@ -431,12 +475,15 @@ bool Lard::FilterClean( FILE* in, FILE* out )
             }
             if( !ok ) break;
         }
-        if( len < ChunkSize )
+        if( len < ChunkSize ) break;
+        rd = ReadFull( read, buf.data(), ChunkSize );
+        if( rd < 0 )
         {
-            if( ferror( in ) ) ok = false;
+            fprintf( stderr, "git-lard filter-clean: error reading input\n" );
+            ok = false;
             break;
         }
-        len = fread( buf.data(), 1, ChunkSize, in );
+        len = rd;
     }
     if( close( fd ) != 0 ) ok = false;
     if( !ok )
@@ -505,7 +552,8 @@ void Lard::Smudge()
             }
             if( size != SIZE_MAX && copied != size )
             {
-                DBGPRINT( "git-lard filter-smudge: invalid size of " << fn << " (expected " << size << ", got " << copied << ")" );
+                fprintf( stderr, "git-lard filter-smudge: %s is damaged (expected %zu bytes, got %" PRIu64 "); run 'git fat verify'\n", fn, size, copied );
+                exit( 1 );
             }
             else
             {
@@ -531,7 +579,7 @@ void Lard::Smudge()
     if( fflush( stdout ) != 0 ) exit( 1 );
 }
 
-void Lard::Checkout()
+bool Lard::Checkout()
 {
     static char objbuf[1024];
     memcpy( objbuf, m_objdir.c_str(), m_objdir.size() );
@@ -548,19 +596,21 @@ void Lard::Checkout()
         exit( 1 );
     }
 
-    static std::vector<std::pair<const char*, const char*>> fileList;
+    struct FileEntry { const char* obj; const char* fn; size_t size; };
+    static std::vector<FileEntry> fileList;
     static shaset missingBlobs;
     static shamap blobToCommit;
 
     auto cb = []( const char* fn, const char* localFn, const char* fileSha ) {
-        const char* sha1 = GetFatObjectSha1( fn );
+        size_t size;
+        const char* sha1 = GetFatObjectSha1( fn, &size );
         if( !sha1 ) return;
         memcpy( objbufptr, sha1, 40 );
 
         struct stat sb;
         if( stat( objbuf, &sb ) == 0 )
         {
-            fileList.emplace_back( strdup( objbuf ), strdup( fn ) );
+            fileList.push_back( FileEntry { strdup( objbuf ), strdup( fn ), size } );
             utime( fn, nullptr );
         }
         else
@@ -580,14 +630,18 @@ void Lard::Checkout()
         {
             return CheckoutData {};
         }
-        printf( "Restoring %s -> %s\n", it->first + objbufskip, it->second );
-        CheckoutData ret { it->first, it->second };
+        printf( "Restoring %s -> %s\n", it->obj + objbufskip, it->fn );
+        CheckoutData ret { it->obj, it->fn, it->size };
         ++it;
         return ret;
     };
 
-    CheckoutFiles( listCb );
+    const int failed = CheckoutFiles( listCb );
     printf( "\n" );
+    if( failed )
+    {
+        fprintf( stderr, "Failed to restore %d file(s)\n", failed );
+    }
 
     if( !missingBlobs.empty() )
     {
@@ -616,6 +670,7 @@ void Lard::Checkout()
     }
 
     // deliberately leak fileList here
+    return failed == 0;
 }
 
 void Lard::Pull( int argc, char** argv )
@@ -692,14 +747,14 @@ void Lard::Pull( int argc, char** argv )
     const auto cmd = GetRsyncCommand( false );
     bool ret = ExecuteRsync( cmd, orphans );
 
-    Checkout();
+    const bool checkedOut = Checkout();
 
     if( recurseSubmodules )
     {
         SubmoduleUpdate( true );
     }
 
-    if( !ret )
+    if( !ret || !checkedOut )
     {
         exit( 1 );
     }
@@ -778,10 +833,21 @@ bool Lard::Decode( const char* data, size_t len, const char*& sha1, size_t& size
     {
         // "#$# git-fat <40 hex> <%20d>\n"
         if( data[MagicLen+40] != ' ' || data[GitFatMagic-1] != '\n' ) return false;
-        char num[21];
-        memcpy( num, data + MagicLen + 41, 20 );
-        num[20] = '\0';
-        size = strtoull( num, nullptr, 10 );
+        // right-aligned decimal: optional leading spaces, then at least one digit, nothing else
+        const char* f = data + MagicLen + 41;
+        int i = 0;
+        while( i < 20 && f[i] == ' ' ) i++;
+        if( i == 20 ) return false;
+        uint64_t v = 0;
+        for( ; i<20; i++ )
+        {
+            if( f[i] < '0' || f[i] > '9' ) return false;
+            const unsigned d = f[i] - '0';
+            if( v > ( UINT64_MAX - d ) / 10 ) return false;
+            v = v * 10 + d;
+        }
+        if( v >= SIZE_MAX ) return false;   // SIZE_MAX is reserved for "size unknown"
+        size = v;
     }
     else
     {
@@ -814,7 +880,7 @@ const char* Lard::Encode( const char* sha1, size_t size, size_t& len )
     return ret;
 }
 
-const char* Lard::GetFatObjectSha1( const char* fn )
+const char* Lard::GetFatObjectSha1( const char* fn, size_t* outSize )
 {
     struct stat sb;
     if( lstat( fn, &sb ) != 0 ) return nullptr;
@@ -832,6 +898,7 @@ const char* Lard::GetFatObjectSha1( const char* fn )
     if( !Decode( buf, len, sha1, size ) )
         return nullptr;
 
+    if( outSize ) *outSize = size;
     return sha1;
 }
 

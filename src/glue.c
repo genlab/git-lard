@@ -18,6 +18,7 @@
 #include "git/repository.h"
 #include "git/hashmap.h"
 #include "git/tree.h"
+#include "git/streaming.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -350,10 +351,11 @@ void ListFiles( void(*cb)( const char*, const char*, const char* ) )
 
 static struct lock_file lock_file;
 
-void CheckoutFiles( struct CheckoutData(*cb)() )
+int CheckoutFiles( struct CheckoutData(*cb)() )
 {
+    int failed = 0;
     struct CheckoutData data = cb();
-    if( !data.from ) return;
+    if( !data.from ) return 0;
 
     assert( &the_index );
     int newfd = hold_locked_index( &lock_file, LOCK_DIE_ON_ERROR );
@@ -371,26 +373,54 @@ void CheckoutFiles( struct CheckoutData(*cb)() )
             if( ce_namelen( ce ) != namelen || memcmp( ce->name, data.to, namelen ) ) break;
             pos++;
 
+            /* Check the cached object before touching the working tree file. */
             int in = open( data.from, O_RDONLY );
             if( in < 0 )
             {
                 fprintf( stderr, "Cannot open %s: %s\n", data.from, strerror( errno ) );
+                failed++;
                 break;
             }
-            int out = open( data.to, O_WRONLY | O_TRUNC );
-            if( out < 0 )
+            struct stat sin;
+            if( fstat( in, &sin ) != 0 || !S_ISREG( sin.st_mode ) ||
+                ( data.size != SIZE_MAX && (uint64_t)sin.st_size != data.size ) )
+            {
+                fprintf( stderr, "Not restoring %s: %s is damaged; run 'git fat verify'\n", data.to, data.from );
+                close( in );
+                failed++;
+                break;
+            }
+
+            /* Keep the placeholder so it can be put back if the copy fails. */
+            char placeholder[128];
+            ssize_t phlen = -1;
+            int out = open( data.to, O_RDWR );
+            if( out >= 0 ) phlen = pread( out, placeholder, sizeof( placeholder ), 0 );
+            if( out < 0 || phlen < 0 || ftruncate( out, 0 ) != 0 )
             {
                 fprintf( stderr, "Cannot write %s: %s\n", data.to, strerror( errno ) );
+                if( out >= 0 ) close( out );
                 close( in );
+                failed++;
                 break;
             }
             uint64_t copied;
             int err = CopyFdToFd( in, out, &copied );
+            const int saved = errno;
             close( in );
-            if( close( out ) != 0 ) err = -1;
+            if( err == 0 && data.size != SIZE_MAX && copied != data.size ) err = -1;
             if( err != 0 )
             {
-                fprintf( stderr, "Error restoring %s: %s\n", data.to, strerror( errno ) );
+                if( ftruncate( out, 0 ) != 0 || pwrite( out, placeholder, phlen, 0 ) != phlen )
+                {
+                    fprintf( stderr, "Could not put back placeholder of %s\n", data.to );
+                }
+            }
+            if( close( out ) != 0 && err == 0 ) err = -1;
+            if( err != 0 )
+            {
+                fprintf( stderr, "Error restoring %s: %s\n", data.to, strerror( saved ) );
+                failed++;
                 break;
             }
 
@@ -412,6 +442,7 @@ void CheckoutFiles( struct CheckoutData(*cb)() )
         fprintf( stderr, "Unable to write new index file\n" );
         exit( 1 );
     }
+    return failed;
 }
 
 const char* GetSha1( const char* name )
@@ -615,4 +646,31 @@ int IndexGetEntry( const char* path, unsigned int* mode, char hexout[41], int* s
     *stage = ce_stage( ce );
     memcpy( hexout, oid_to_hex( &ce->oid ), 41 );
     return 1;
+}
+
+struct git_istream* OpenBlobStream( const char* hex, size_t* size )
+{
+    unsigned char sha1[20];
+    if( get_sha1_hex( hex, sha1 ) ) return NULL;
+    enum object_type type;
+    unsigned long sz;
+    struct git_istream* st = open_istream( sha1, &type, &sz, NULL );
+    if( !st ) return NULL;
+    if( type != OBJ_BLOB )
+    {
+        close_istream( st );
+        return NULL;
+    }
+    *size = sz;
+    return st;
+}
+
+ssize_t ReadBlobStream( struct git_istream* st, char* buf, size_t len )
+{
+    return read_istream( st, buf, len );
+}
+
+void CloseBlobStream( struct git_istream* st )
+{
+    close_istream( st );
 }
